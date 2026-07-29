@@ -1,0 +1,80 @@
+// The shape of the app's data. After editing this file, run:
+//   npx prisma migrate dev --name describe-your-change
+//
+// Money is always stored as whole cents (Int), never as a decimal, so that
+// arithmetic can't drift. Format it for display with formatMoney() in src/lib/money.ts.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+/// A buyer. Each buyer has a fixed spending allowance (budgetCents).
+model User {
+  id           String     @id @default(cuid())
+  email        String     @unique
+  name         String
+  passwordHash String
+  budgetCents  Int
+  createdAt    DateTime   @default(now())
+  cartItems    CartItem[]
+  orders       Order[]
+}
+
+/// An item in the furniture catalogue.
+model Product {
+  id          String      @id @default(cuid())
+  name        String
+  description String
+  category    String
+  priceCents  Int
+  /// Stand-in for a product photo: an emoji glyph plus a Tailwind gradient.
+  /// Swap these two fields for an imageUrl once real photography exists.
+  emoji       String
+  accent      String
+  inStock     Boolean     @default(true)
+  createdAt   DateTime    @default(now())
+  cartItems   CartItem[]
+  orderItems  OrderItem[]
+}
+
+/// A product sitting in a buyer's cart, before they place the order.
+/// One row per (buyer, product) pair — quantity tracks how many.
+model CartItem {
+  id        String   @id @default(cuid())
+  userId    String
+  productId String
+  quantity  Int      @default(1)
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, productId])
+}
+
+/// A placed order. Int id so it can be shown to buyers as "Order #1".
+model Order {
+  id         Int         @id @default(autoincrement())
+  userId     String
+  totalCents Int
+  createdAt  DateTime    @default(now())
+  user       User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items      OrderItem[]
+}
+
+/// A line on a placed order. Name and price are copied in at order time so
+/// that later catalogue edits never rewrite the buyer's order history.
+model OrderItem {
+  id             String  @id @default(cuid())
+  orderId        Int
+  productId      String
+  productName    String
+  quantity       Int
+  unitPriceCents Int
+  order          Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product        Product @relation(fields: [productId], references: [id])
+}
