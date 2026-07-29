@@ -10,7 +10,9 @@ The core user journey:
 
 1. A buyer logs in.
 2. They browse a catalogue of furniture products.
-3. They add products to a cart and place an order.
+3. They add products to a cart and place an order — or type a plain-English
+   request to a shopping assistant instead, which can search, look things
+   up, check the balance, and buy on their behalf.
 4. Orders are checked against the buyer's **real balance**, and placing an
    order is the actual payment — both live on the furniture shop's own
    external API, not in this app's database. The buyer can always see their
@@ -48,6 +50,7 @@ The owner has **no coding background**. This shapes how to work here:
 | Database | SQLite | A real database in a single project file. Nothing to install or start |
 | DB access | Prisma | Data shape defined once in `schema.prisma`; generates typed, injection-safe queries |
 | Auth | Signed session cookie + bcrypt password hashing | Standard libraries, ~60 lines, no framework configuration to fight |
+| Shopping assistant | Azure OpenAI (`gpt-5-mini`), called via plain `fetch` | Same "no SDK, no extra moving part" approach already used for the furniture shop's own API |
 | Runtime | Node.js 25, npm 11 | Already installed |
 
 Deliberately **not** used, and why — revisit only if the owner asks:
@@ -74,13 +77,18 @@ src/
     catalogue/      Browse products
     cart/
     orders/         Order history + remaining balance
+    assistant/      Plain-English shopping assistant (text box + reply)
   components/       Reused UI pieces (ProductCard, BudgetBar, Nav, BuyButtonForm)
   lib/
     db.ts           Shared Prisma client (single instance)
     session.ts      Read/write the login cookie; get the current user
     actions.ts      Server actions: add to cart, place order (= real payment)
+    orders.ts       Shared "charge + record" logic behind every order path
     balance.ts      Live balance + order placement via the shop's own API
     catalogue.ts    Live catalogue sync from the shop's own API
+    agentTools.ts   The four tools (search/get/balance/order) the assistant can call
+    agent.ts        Azure OpenAI tool-calling loop behind the assistant
+    agentActions.ts Server action wiring the text box to the agent
 .env                Secrets. Never committed.
 .env.example        Committed template showing which keys are needed.
 ```
@@ -155,6 +163,54 @@ Other:
   Next.js 16 → 9, which is far worse. Leave them.
 - `bcryptjs` v3 ships its own types; don't install `@types/bcryptjs` (it
   shadows them and breaks the build).
+
+## Shopping assistant
+
+`/assistant` is a single text box: the buyer types a plain-English request,
+the reply appears below it. No conversation memory between asks — each
+request is independent.
+
+Behind it, `runAgent()` (`src/lib/agent.ts`) runs a standard tool-calling
+loop against an Azure OpenAI deployment (config in `.env`:
+`AZURE_OPENAI_ENDPOINT` / `_API_VERSION` / `_DEPLOYMENT` / `_API_KEY`), giving
+the model four tools defined in `src/lib/agentTools.ts`:
+
+- `search_catalogue` — exact category match only, no price/colour/style
+  filtering.
+- `get_product` — one exact `item_id`, not a name search.
+- `check_balance` — the buyer's real, current balance.
+- `place_order` — a real, irreversible charge (shares `chargeAndRecordOrder`
+  in `src/lib/orders.ts` with the cart and Buy-button flows, so an
+  agent-placed order writes the same local receipt they do).
+
+**The system prompt tells the model to do the reasoning the API can't.**
+The shop's search API only supports an exact category filter — nothing
+fuzzy, no price range, no colour. So rather than the tool silently failing
+or the model assuming the store "doesn't have" something, the prompt
+explicitly instructs it to call `search_catalogue` for the plain list (by
+category if one clearly applies) and then judge "cheap", a colour, or a
+vibe *itself*, over the results — the same principle behind how these four
+tools were designed in the first place. Verified live: asked for "the
+cheapest chair" and it fetched the whole Chairs category and picked the
+actual lowest price out of the plain list, rather than trying to pass
+`price` as a search parameter.
+
+**`userId` is bound server-side, never model-fillable.** The shop API
+itself doesn't verify that whoever calls `GET /users/{user_id}` or
+`POST /orders` actually *is* that user — the API key alone grants access.
+None of the four tool schemas expose a `user_id` parameter to the model;
+`runAgentTool()` always uses the `userId` the server action already
+established via `requireUser()`. Otherwise a confused or manipulated prompt
+could read or spend against a different buyer's account just by naming
+their id.
+
+**The assistant can really spend money — there is no confirmation step.**
+Given a clear instruction like "buy the cheapest bar stool," it calls
+`place_order` directly; the system prompt asks it to only do this when the
+request is unambiguous, and to ask a clarifying question rather than guess
+when it isn't, but there's no separate "are you sure?" click in the UI the
+way the cart flow has (a disabled button that still requires a real
+submit). Worth adding if this needs to be safer than "trust the prompt."
 
 ## Status
 
@@ -254,6 +310,19 @@ Verified by driving the real HTTP endpoints, not just by reading the code:
     to `placeExternalOrder()` (`balance.ts`) — previously a 404 fell into
     the same generic "couldn't reach the payment system" bucket as an
     actual network failure, which was misleading.
+- The shopping assistant (`/assistant`) was driven end-to-end with real
+  requests, not mocked ones:
+  - "What is my current balance?" → correct real figure, via `check_balance`.
+  - "Find me the cheapest chair, don't buy anything" → called
+    `search_catalogue` (category: Chairs), then picked the actual lowest
+    price out of the plain results itself (there is no price parameter to
+    call), listed a few cheap options, and asked a clarifying follow-up
+    instead of assuming — balance confirmed unchanged.
+  - "Buy me the single cheapest item in Trolleys" → correctly identified
+    and bought a $19.60 "Chopping board," reporting the new balance in its
+    reply. Confirmed independently against the shop's API that the real
+    balance dropped by exactly $19.60, and that a matching local
+    `Order`/`OrderItem` row was written and shown on `/orders`.
 
 Known gaps, deliberately left:
 
@@ -268,6 +337,10 @@ Known gaps, deliberately left:
   disagree. Rare (would need a mid-request crash/DB failure), and
   acceptable for a hackathon demo; would need real handling before any
   production use.
+- The shopping assistant has no conversation memory — each request to
+  `/assistant` is independent, so "buy the second one" referring to a
+  previous reply won't work. Deliberate, to keep the first version simple;
+  would need message history (client- or server-held) to fix.
 - No sign-up screen. Buyers are created by the seed script; a real deployment
   needs either an admin screen or an invite flow.
 - No login rate limiting. Fine locally; needed before any public deployment.

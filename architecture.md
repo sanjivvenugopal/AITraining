@@ -12,6 +12,7 @@ How the app is built. Companion to `requirements.md` (what it does) and
 | Database | SQLite, single file `./dev.db` | Resolves relative to project root, not `prisma/` |
 | ORM | Prisma 7, `PrismaClient` + `@prisma/adapter-better-sqlite3` | Client generated to `src/generated/prisma/` (git-ignored) |
 | Auth | Signed JWT session cookie (`jose`) + `bcryptjs` password hashing | No third-party auth provider |
+| Shopping assistant | Azure OpenAI (`gpt-5-mini`) via plain `fetch` | Same "no SDK" approach as every other external call in this app |
 | Runtime | Node.js 25, npm 11 | |
 
 No separate API server: everything is either a Next.js page (server
@@ -252,6 +253,91 @@ queries themselves are under 100ms, so the cost is React server-rendering
 that many cards, not the live sync. There's no pagination or
 category-narrowing yet; worth a follow-up if this catalogue size sticks.
 
+## Shopping assistant
+
+`/assistant` ([page.tsx](src/app/assistant/page.tsx) +
+[AskForm.tsx](src/app/assistant/AskForm.tsx)) is one text box and one reply,
+wired through `askAgent()` ([agentActions.ts](src/lib/agentActions.ts)) with
+the same `useActionState` pattern as `PlaceOrderForm` — no conversation
+history is kept, so each submission is a fresh, independent run.
+
+```
+User types a request
+   -> askAgent()                (src/lib/agentActions.ts)
+        -> requireUser()
+        -> runAgent(userId, message)   (src/lib/agent.ts)
+             loop:
+               -> Azure OpenAI chat completion, given agentToolSchemas
+               <- assistant message: either final text, or tool_calls
+               -> runAgentTool(userId, name, args)   (src/lib/agentTools.ts)
+                    -> the shop's catalogue/balance/orders API
+               <- tool result appended to the message history, loop again
+   <- final reply text
+```
+
+### The four tools ([agentTools.ts](src/lib/agentTools.ts))
+
+| Tool | Calls | What it can't do |
+| --- | --- | --- |
+| `search_catalogue` | `GET /catalogue/search-index` | Exact category match only — no price range, colour, or fuzzy/style matching |
+| `get_product` | `GET /catalogue/{item_id}` | Needs an exact `item_id` already; not a name search |
+| `check_balance` | `GET /users/{user_id}` | A snapshot only — nothing reserves funds between this call and a later order |
+| `place_order` | `POST /orders` | Real and irreversible; an invalid line item rejects the whole order, not just that line |
+
+Each tool's `description` field folds these limits in directly — that's the
+only thing the model actually sees, so the honesty has to live there, not
+just in a comment. `search_catalogue`'s description explicitly tells the
+model to fetch the plain list and judge fuzzy criteria itself, rather than
+expecting the tool to filter — this is the load-bearing instruction that
+makes "find me a cheap chair" work at all, since there's no `price`
+parameter to call.
+
+`place_order` calls `chargeAndRecordOrder()` ([orders.ts](src/lib/orders.ts)) —
+the exact same real-payment function the cart and Buy button use — so an
+order the assistant places is indistinguishable in `/orders` history from
+one placed by clicking. See "Balance and order placement" above for what
+that function actually does (a genuine API charge, then a local
+`Order`/`OrderItem` write using the price the shop's API actually charged).
+
+### Why `userId` is never a tool parameter
+
+None of the four tool schemas expose `user_id` — `runAgentTool()` always
+uses the `userId` bound from `requireUser()` at the top of `askAgent()`, not
+anything the model supplies. This matters because the shop API itself
+doesn't authenticate that a caller *is* the `user_id` it's given — the API
+key alone grants access to `GET /users/{user_id}` and `POST /orders` for
+*any* id. If `user_id` were model-fillable, a manipulated or confused
+prompt could read or spend against a different buyer's account just by
+naming it. Binding it server-side, once, outside the model's control is
+what actually prevents that — not anything stated in the system prompt.
+
+### System prompt ([agent.ts](src/lib/agent.ts))
+
+Beyond the per-tool descriptions, the system prompt sets three behavioral
+rules: (1) do the fuzzy reasoning yourself when the API can't, rather than
+declaring something unavailable; (2) only call `place_order` on a clear buy
+instruction, asking a clarifying question instead of guessing when it's
+ambiguous; (3) always state the price paid and new balance after a
+purchase. There is deliberately no code-level confirmation step before
+`place_order` fires — no disabled button to bypass, no second click. The
+model is instructed to be careful; nothing in the app enforces it. Verified
+this works as intended (see `CLAUDE.md` "Status" for the actual test
+transcripts), but it's a real gap if stronger guarantees are ever needed —
+a confirm-then-execute UI flow would close it.
+
+### Azure OpenAI wiring
+
+Plain `fetch` to
+`{AZURE_OPENAI_ENDPOINT}/openai/deployments/{AZURE_OPENAI_DEPLOYMENT}/chat/completions?api-version={AZURE_OPENAI_API_VERSION}`,
+with `api-key: {AZURE_OPENAI_API_KEY}` — no `openai` SDK dependency, same
+minimal-moving-parts approach as `balance.ts`/`catalogue.ts`. The loop caps
+at `MAX_TOOL_TURNS = 6` round-trips before giving up with a "needed more
+steps" reply, so a model stuck calling tools in circles can't hang a
+request indefinitely. Every failure mode (missing env config, network
+error, non-2xx response, an unparseable reply) returns a plain-English
+`reply` string rather than throwing — the assistant page can't crash from
+this, it can only reply badly.
+
 ## Auth
 
 - [session.ts](src/lib/session.ts): signs a JWT (HS256, via `jose`) holding
@@ -285,17 +371,22 @@ src/
     catalogue/       Product grid grouped by category
     cart/           Line items, quantity controls, PlaceOrderForm
     orders/         Order history + budget summary
+    assistant/      AskForm (client component) + page — the shopping assistant
     page.tsx        Root: redirects to /catalogue or /login
   components/       ProductCard, BudgetBar, Nav, SubmitButton, BuyButtonForm (shared UI)
   lib/
     db.ts               Single shared PrismaClient (globalThis-cached in dev)
     session.ts          Cookie read/write
     dal.ts              getCurrentUser / requireUser / getBudget
-    actions.ts          All server actions (auth + cart + orders)
+    actions.ts          Server actions: auth + cart (place order calls orders.ts)
+    orders.ts           chargeAndRecordOrder — shared by cart, Buy, and the agent
     money.ts            Cents -> display string
     catalogue.ts        Live sync from the shop's catalogue API into Product
     catalogue-mapping.ts Source-shape -> Product-shape, shared with import-catalog.ts
     balance.ts          Live balance + real order placement via the shop's API
+    agentTools.ts       The four agent tools, wrapping the shop's catalogue/balance/orders API
+    agent.ts            Azure OpenAI tool-calling loop
+    agentActions.ts     Server action wiring AskForm to the agent
   generated/prisma/ Prisma client output (git-ignored)
 ```
 

@@ -32,6 +32,29 @@ buyer's real balance on the shop's own system, not a local simulation.
    and asked to adjust, and nothing is charged.
 6. **See order history.** Past orders are listed with what was bought and
    when, alongside the buyer's current real balance.
+7. **Or just ask.** Instead of browsing, the buyer can type a plain-English
+   request to a shopping assistant — "find me a cheap black bar stool" or
+   "buy the cheapest chair you have" — and it searches, reasons about which
+   results actually match, and can place a real order on their behalf.
+
+## Shopping assistant rules
+
+- The buyer types one request at a time into a text box and gets one reply
+  back — there's no back-and-forth conversation memory, so each request
+  needs to stand on its own (referring back to "the second one" from an
+  earlier answer won't work).
+- The shop's own systems can only search by an exact category — nothing
+  fuzzy, no price range, no colour filter. When a request needs that kind
+  of judgement ("cheap", a colour, a vibe), the assistant fetches the plain,
+  unfiltered list of matching products and works out which ones actually
+  fit itself, rather than pretending the shop can filter for it or telling
+  the buyer something isn't available just because it can't be searched for
+  directly.
+- When the buyer clearly asks it to buy something, the assistant places a
+  real order — the same genuine, irreversible charge as the Buy button —
+  and reports back exactly what it bought, for how much, and the new
+  balance. If it's not clear which item is meant, it asks instead of
+  guessing, and it will not buy anything speculatively.
 
 ## Balance rules
 
@@ -113,6 +136,11 @@ buyer's real balance on the shop's own system, not a local simulation.
 - No password reset or rate-limiting on login — acceptable for a local demo,
   not for a public one.
 - No real product photography — pictures are an emoji plus a colour swatch.
+- No separate "are you sure?" step before the shopping assistant completes a
+  purchase it decides you clearly asked for — unlike the cart's disabled
+  button, there's no extra click to override. It's told to ask first when
+  a request is ambiguous, but that's a judgement call it's making, not a
+  hard rule the app enforces.
 
 ## How to verify it works
 
@@ -130,3 +158,8 @@ check that:
 - Attempting to place an order that exceeds the remaining balance is
   refused, with a message stating how much over it is, and the real balance
   is confirmed unchanged afterward.
+- Asking the assistant something the shop can't search for directly (e.g.
+  "the cheapest chair") gets a real answer worked out from the actual
+  catalogue, not a "sorry, I can't search by price" refusal — and asking it
+  to buy something specific results in a genuine order, reflected in order
+  history and the real balance afterward.

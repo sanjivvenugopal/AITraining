@@ -13,7 +13,7 @@ export async function Nav({
   current,
 }: {
   user: CurrentUser;
-  current: "catalogue" | "cart" | "orders";
+  current: "catalogue" | "cart" | "orders" | "assistant";
 }) {
   const [cartCount, budget] = await Promise.all([
     db.cartItem.aggregate({
@@ -46,6 +46,9 @@ export async function Nav({
           </NavLink>
           <NavLink href="/orders" active={current === "orders"}>
             Orders
+          </NavLink>
+          <NavLink href="/assistant" active={current === "assistant"}>
+            Ask
           </NavLink>
         </nav>
 
