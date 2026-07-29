@@ -11,12 +11,16 @@ The core user journey:
 1. A buyer logs in.
 2. They browse a catalogue of furniture products.
 3. They add products to a cart and place an order.
-4. Orders are checked against a **budget** assigned to that buyer. Spend is
-   tracked so the buyer can always see how much budget remains.
+4. Orders are checked against the buyer's **real balance**, and placing an
+   order is the actual payment — both live on the furniture shop's own
+   external API, not in this app's database. The buyer can always see their
+   current balance.
 
-Scope is deliberately small: one user role (buyer), one shop, no payment
-processing, no shipping, no admin UI. Preference is always for the smallest
-thing that demos convincingly.
+Scope is deliberately small: one user role (buyer), one shop, no shipping,
+no admin UI. Preference is always for the smallest thing that demos
+convincingly. ("No payment processing" no longer quite holds — order
+placement now really does debit a real balance via the shop's API — but it's
+still not *this app's* payment processing to build or maintain.)
 
 ## Working with the project owner
 
@@ -69,12 +73,14 @@ src/
     login/
     catalogue/      Browse products
     cart/
-    orders/         Order history + remaining budget
-  components/       Reused UI pieces (ProductCard, BudgetBar, Nav)
+    orders/         Order history + remaining balance
+  components/       Reused UI pieces (ProductCard, BudgetBar, Nav, BuyButtonForm)
   lib/
     db.ts           Shared Prisma client (single instance)
     session.ts      Read/write the login cookie; get the current user
-    actions.ts      Server actions: add to cart, place order, budget checks
+    actions.ts      Server actions: add to cart, place order (= real payment)
+    balance.ts      Live balance + order placement via the shop's own API
+    catalogue.ts    Live catalogue sync from the shop's own API
 .env                Secrets. Never committed.
 .env.example        Committed template showing which keys are needed.
 ```
@@ -88,8 +94,10 @@ Where to make a change:
 
 ## Conventions
 
-- Budget enforcement is a **server-side** check in `src/lib/actions.ts`.
-  Hiding the button in the UI is a convenience, never the actual guard.
+- Balance enforcement happens **server-side**, in `placeOrder()`
+  (`src/lib/actions.ts`), which calls the furniture shop's own external API
+  (`src/lib/balance.ts`) to check and debit the real balance. Hiding the
+  button in the UI is a convenience, never the actual guard.
 - Store money as **integer cents**, not floats. Format for display only.
 - Password hashes only — never store or log a plaintext password.
 - All database access goes through the shared client in `src/lib/db.ts`.
@@ -152,15 +160,61 @@ Other:
 
 Day 1 build complete and verified end to end. The full journey works: log in →
 browse catalogue → add to cart → adjust quantities → place order → see order
-history with the budget updated.
+history with the balance updated.
 
 Decisions locked in with the owner:
 
 - **Local only.** Demoed from the owner's laptop at `localhost:3000`. No
   hosting, no public URL, so SQLite stays.
-- **Invented catalogue.** 12 fictional furniture products in `prisma/seed.ts`.
-  Product "photos" are an emoji plus a gradient (`emoji` + `accent` columns) —
-  chosen so the app needs no image files and no network.
+- **Real catalogue, no real photos.** The 12 invented placeholder products
+  are gone. There are now two sources feeding the same real furniture
+  dataset (762 products across 17 categories):
+  - **Live, at runtime:** every visit to `/catalogue` calls
+    `refreshCatalogueFromApi()` (`src/lib/catalogue.ts`), which pulls current
+    prices/names/categories from the shop's own catalogue API
+    (`https://day1.training.cognitivo.com.au/catalogue/search-index`, sent
+    with the `x-api-key` header from `API_KEY` in `.env`) and upserts them
+    into the local `Product` table by id. Nothing is ever deleted there, so
+    `CartItem`/`OrderItem` rows keep pointing at valid products even if an
+    item later drops out of the live feed. The upstream API is slow
+    (multi-second responses), so a sync only actually runs once per 60
+    seconds (`SYNC_INTERVAL_MS`) — more frequent visits reuse what's already
+    local. A failed fetch is logged and swallowed, falling back to
+    whatever was last synced, so a network hiccup never breaks the page.
+  - **Offline fallback, at seed time:** `prisma/import-catalog.ts` is the
+    original one-off puller from a training MongoDB instance
+    (`MONGODB_URI` in `.env` — only that script needs it). Its output is
+    snapshotted to `prisma/catalog-data.json`, which `prisma/seed.ts` loads,
+    so `npm run db:seed` / `db:reset` still produce a real-looking catalogue
+    with no network access at all. Re-run the script only if that snapshot
+    should be refreshed.
+
+  Both paths map source rows into this app's `Product` shape the same way,
+  via the shared `src/lib/catalogue-mapping.ts`. Product "photos" are still
+  an emoji plus a gradient (`emoji` + `accent` columns, assigned per
+  category) — chosen so the app needs no image files.
+- **Balance and order placement are real, and live on the shop's API, not
+  this app's database.** `src/lib/balance.ts` calls:
+  - `GET /users/{API_USER_ID}` for the buyer's current balance — shown in
+    `BudgetBar` and the nav pill (`getBudget()` in `dal.ts`, no arguments
+    anymore — it used to read `User.budgetCents`, which is now unused).
+  - `POST /orders` to actually place the order. Per the shop API's own docs,
+    "this is also the payment — it debits the balance," checked and applied
+    atomically on their end, with an `Idempotency-Key` sent on every attempt
+    so a retry can't double-charge. A 402 response means insufficient
+    balance; `placeOrder()` (`actions.ts`) turns that into the same
+    friendly "$X over your remaining balance" message the old local check
+    used to produce. Any other failure (network, 5xx) blocks the order with
+    a generic "couldn't reach the payment system" error — it does not fall
+    back to any local check, since that would mean approving spend the
+    live system was never asked about.
+
+  This app's `Order`/`OrderItem` rows are still created locally right after
+  a successful external call, using the prices the API actually charged
+  (never recomputed locally) — so `/orders` history keeps working exactly
+  as before. `User.budgetCents` is no longer read by any code path; the
+  column is still in the schema but is vestigial (see the note in
+  `schema.prisma`).
 
 Verified by driving the real HTTP endpoints, not just by reading the code:
 
@@ -168,14 +222,56 @@ Verified by driving the real HTTP endpoints, not just by reading the code:
   `/login`; a tampered session cookie is treated as signed out.
 - Correct password → 303 + `HttpOnly` session cookie; wrong password and
   unknown email both → no cookie and the same generic message.
-- Over-budget orders are refused **server-side** with no order row written,
-  proven by POSTing the action directly and bypassing the disabled button.
+- `/catalogue` renders real live data (spot-checked "Bar table", $398.00,
+  Bar furniture — matches the live API exactly).
+- Placed a real order end-to-end: added a $90 item, submitted, got a 303 to
+  `/orders?placed=<id>`, confirmed a matching local `Order`/`OrderItem` row,
+  an emptied cart, and — checked directly against the shop's API — the real
+  balance actually went from $5,000.00 to $4,910.00.
+- Over-balance orders are refused **server-side** with no order row written
+  and the real balance left untouched, proven by POSTing the action directly
+  and bypassing the disabled button (added a $2,722 item ×2 against a
+  $4,910 balance; got the friendly over-balance message, confirmed via the
+  API that the balance hadn't moved).
+- The **Buy** button (one-click purchase, no cart) was clicked end-to-end on
+  a real product ("Knob", $1.20): got a 303 to `/orders?placed=<id>`,
+  confirmed the matching local `Order`/`OrderItem` row, and — checked
+  directly against the shop's API — the real balance dropped from
+  $4,910.00 to $4,908.80. Confirmed the cart-based "Place order" still
+  works unchanged after the two actions were refactored to share their
+  payment logic (`chargeAndRecordOrder()` in `actions.ts`).
+- Two failure paths were checked without crashing the page, both by posting
+  a server action directly:
+  - **Insufficient balance:** cart total $5,444 against a $4,828.80 balance
+    → "Insufficient balance: this order is $615.20 over your remaining
+    balance of $4,828.80." Balance confirmed unchanged afterward.
+  - **Product gone from the shop's own catalogue:** inserted a fake local
+    `Product` row (an id the shop's API has never heard of — simulating
+    this app's Product table having a stale row, since it's only ever
+    upserted, never pruned, by `catalogue.ts`) and clicked Buy on it → "This
+    item is no longer available. Remove it and try again." No order
+    created, balance confirmed unchanged. This required adding 404 handling
+    to `placeExternalOrder()` (`balance.ts`) — previously a 404 fell into
+    the same generic "couldn't reach the payment system" bucket as an
+    actual network failure, which was misleading.
 
 Known gaps, deliberately left:
 
+- Rendering all 762 products on one `/catalogue` page takes ~3s in dev mode
+  (confirmed the DB queries themselves are <100ms — the cost is React
+  server-rendering that many cards). No pagination or category filtering
+  exists yet; worth revisiting if this catalogue size is kept long-term.
+- If the external order call succeeds (buyer is charged for real) but the
+  subsequent local `Order`/`OrderItem` write then fails, there's no
+  reconciliation — it's logged loudly and the error surfaces to the buyer,
+  but the local order history and the real balance could momentarily
+  disagree. Rare (would need a mid-request crash/DB failure), and
+  acceptable for a hackathon demo; would need real handling before any
+  production use.
 - No sign-up screen. Buyers are created by the seed script; a real deployment
   needs either an admin screen or an invite flow.
 - No login rate limiting. Fine locally; needed before any public deployment.
-- One buyer role only. No admin, no per-buyer budget editing in the UI.
+- One buyer role only. No admin, no per-buyer budget editing in the UI —
+  moot for budget now anyway, since balance lives on the shop's API.
 - Cart prices are read live from the catalogue, so a price change is reflected
   in an unplaced cart. Prices are frozen only at the moment the order is placed.

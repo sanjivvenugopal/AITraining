@@ -13,12 +13,17 @@ datasource db {
   provider = "sqlite"
 }
 
-/// A buyer. Each buyer has a fixed spending allowance (budgetCents).
+/// A buyer.
 model User {
   id           String     @id @default(cuid())
   email        String     @unique
   name         String
   passwordHash String
+  /// Vestigial. The buyer's real, spendable balance now lives on the
+  /// furniture shop's own external API (see src/lib/balance.ts) and is
+  /// fetched live — this column is no longer read anywhere. Kept rather
+  /// than migrated away to avoid an unrequested schema change; safe to drop
+  /// in a future cleanup.
   budgetCents  Int
   createdAt    DateTime   @default(now())
   cartItems    CartItem[]

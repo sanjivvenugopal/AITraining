@@ -6,7 +6,7 @@ import { formatMoneyShort } from "@/lib/money";
 
 /**
  * The top bar shown on every signed-in page: navigation, a live cart count,
- * the remaining budget at a glance, and sign out.
+ * the remaining balance at a glance, and sign out.
  */
 export async function Nav({
   user,
@@ -20,7 +20,7 @@ export async function Nav({
       where: { userId: user.id },
       _sum: { quantity: true },
     }),
-    getBudget(user),
+    getBudget(),
   ]);
 
   const itemsInCart = cartCount._sum.quantity ?? 0;
@@ -52,13 +52,17 @@ export async function Nav({
         <div className="ml-auto flex items-center gap-4 text-sm">
           <span
             className={`hidden rounded-full px-3 py-1 font-medium tabular-nums sm:inline ${
-              budget.remainingCents <= 0
-                ? "bg-red-50 text-red-700"
-                : "bg-emerald-50 text-emerald-800"
+              budget.remainingCents === null
+                ? "bg-brand-50 text-brand-600"
+                : budget.remainingCents <= 0
+                  ? "bg-red-50 text-red-700"
+                  : "bg-emerald-50 text-emerald-800"
             }`}
-            title="Budget remaining"
+            title="Balance remaining"
           >
-            {formatMoneyShort(Math.max(0, budget.remainingCents))} left
+            {budget.remainingCents === null
+              ? "Balance unavailable"
+              : `${formatMoneyShort(Math.max(0, budget.remainingCents))} left`}
           </span>
 
           <span className="hidden text-brand-600 md:inline">{user.name}</span>

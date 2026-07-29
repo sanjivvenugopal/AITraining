@@ -7,6 +7,7 @@ import { db } from "@/lib/db";
 import { requireUser } from "@/lib/dal";
 import { createSession, destroySession } from "@/lib/session";
 import { formatMoney } from "@/lib/money";
+import { placeExternalOrder, getLiveBalanceCents } from "@/lib/balance";
 
 // Everything that changes data lives here.
 //
@@ -122,6 +123,100 @@ export async function removeFromCart(formData: FormData): Promise<void> {
 
 // -- Orders -----------------------------------------------------------------
 
+type OrderLine = {
+  productId: string;
+  quantity: number;
+  productName: string;
+  /** Used only if the shop's API response somehow omits this line's price. */
+  fallbackUnitPriceCents: number;
+};
+
+type ChargeResult = { ok: true; orderId: number } | { ok: false; error: string };
+
+/**
+ * The shared real-payment step behind both "Place order" (cart, many lines)
+ * and "Buy" (a single product, one line): charges the shop's own API, then
+ * writes a matching local Order/OrderItem record. Does not touch the cart —
+ * callers that need it cleared do that themselves afterwards.
+ */
+async function chargeAndRecordOrder(
+  userId: string,
+  lines: OrderLine[],
+): Promise<ChargeResult> {
+  // This is the real payment step: the shop's own API checks the buyer's
+  // live balance and debits it atomically. There's no local budget left to
+  // re-check here — see the note on budgetCents in schema.prisma.
+  const result = await placeExternalOrder(
+    lines.map((line) => ({ itemId: line.productId, quantity: line.quantity })),
+  );
+
+  if (!result.ok) {
+    if (result.reason === "insufficient_funds") {
+      const remainingCents = await getLiveBalanceCents();
+      const orderTotalCents = lines.reduce(
+        (sum, line) => sum + line.fallbackUnitPriceCents * line.quantity,
+        0,
+      );
+      return {
+        ok: false,
+        error:
+          remainingCents === null
+            ? "Insufficient balance: this order is more than your remaining balance."
+            : `Insufficient balance: this order is ${formatMoney(
+                orderTotalCents - remainingCents,
+              )} over your remaining balance of ${formatMoney(remainingCents)}.`,
+      };
+    }
+    if (result.reason === "not_found") {
+      // A product this app still has locally (never pruned on sync — see
+      // catalogue.ts) has since disappeared from the shop's own catalogue.
+      return {
+        ok: false,
+        error: "This item is no longer available. Remove it and try again.",
+      };
+    }
+    // Network error, 5xx, or anything else unexpected — refuse rather than
+    // guess, but never let it bubble up as an unhandled crash.
+    return { ok: false, error: result.message };
+  }
+
+  // Prices come from what the shop's API actually charged, never recomputed
+  // locally, so this app's own order history can't drift from the real charge.
+  const unitPriceByProductId = new Map(
+    result.items.map((item) => [item.itemId, item.unitPriceCents]),
+  );
+
+  try {
+    const order = await db.order.create({
+      data: {
+        userId,
+        totalCents: result.totalCents,
+        items: {
+          create: lines.map((line) => ({
+            productId: line.productId,
+            // Copied in, so editing the catalogue later can't rewrite history.
+            productName: line.productName,
+            quantity: line.quantity,
+            unitPriceCents:
+              unitPriceByProductId.get(line.productId) ?? line.fallbackUnitPriceCents,
+          })),
+        },
+      },
+      select: { id: true },
+    });
+    return { ok: true, orderId: order.id };
+  } catch (error) {
+    // The shop's API has already charged the buyer at this point — this
+    // only fails to record the local receipt/history, so it's logged loudly
+    // rather than silently swallowed.
+    console.error(
+      `Order ${result.orderId} was placed and paid via the shop's API, but saving local order history failed.`,
+      error,
+    );
+    throw error;
+  }
+}
+
 export async function placeOrder(
   _prevState: FormState,
   _formData: FormData,
@@ -144,70 +239,65 @@ export async function placeOrder(
     };
   }
 
-  // Price comes from the database, never from the submitted form, so the total
-  // can't be talked down by editing the page.
-  const totalCents = cart.reduce(
-    (sum, item) => sum + item.product.priceCents * item.quantity,
-    0,
+  const result = await chargeAndRecordOrder(
+    user.id,
+    cart.map((item) => ({
+      productId: item.productId,
+      quantity: item.quantity,
+      productName: item.product.name,
+      fallbackUnitPriceCents: item.product.priceCents,
+    })),
   );
 
-  let orderId: number;
-  try {
-    orderId = await db.$transaction(async (tx) => {
-      // Re-check the budget inside the transaction. Checking beforehand would
-      // leave a gap in which a second, simultaneous order could also pass.
-      const { _sum } = await tx.order.aggregate({
-        where: { userId: user.id },
-        _sum: { totalCents: true },
-      });
-      const remainingCents = user.budgetCents - (_sum.totalCents ?? 0);
-
-      if (totalCents > remainingCents) {
-        throw new BudgetExceeded(totalCents, remainingCents);
-      }
-
-      const order = await tx.order.create({
-        data: {
-          userId: user.id,
-          totalCents,
-          items: {
-            create: cart.map((item) => ({
-              productId: item.productId,
-              // Copied in, so editing the catalogue later can't rewrite history.
-              productName: item.product.name,
-              quantity: item.quantity,
-              unitPriceCents: item.product.priceCents,
-            })),
-          },
-        },
-        select: { id: true },
-      });
-
-      await tx.cartItem.deleteMany({ where: { userId: user.id } });
-      return order.id;
-    });
-  } catch (error) {
-    if (error instanceof BudgetExceeded) {
-      return {
-        error: `This order is ${formatMoney(
-          error.totalCents - error.remainingCents,
-        )} over your remaining budget of ${formatMoney(error.remainingCents)}.`,
-      };
-    }
-    throw error;
+  if (!result.ok) {
+    return { error: result.error };
   }
+
+  await db.cartItem.deleteMany({ where: { userId: user.id } });
 
   revalidatePath("/catalogue");
   revalidatePath("/cart");
   revalidatePath("/orders");
-  redirect(`/orders?placed=${orderId}`);
+  redirect(`/orders?placed=${result.orderId}`);
 }
 
-class BudgetExceeded extends Error {
-  constructor(
-    readonly totalCents: number,
-    readonly remainingCents: number,
-  ) {
-    super("Order exceeds remaining budget");
+/**
+ * One-click purchase of a single product, bypassing the cart entirely.
+ * Same real payment step as "Place order" — see chargeAndRecordOrder.
+ */
+export async function buyNow(
+  _prevState: FormState,
+  formData: FormData,
+): Promise<FormState> {
+  const user = await requireUser();
+  const productId = String(formData.get("productId") ?? "");
+  if (!productId) {
+    return { error: "Something went wrong — please try again." };
   }
+
+  // Confirm the product actually exists rather than trusting the submitted id.
+  const product = await db.product.findUnique({ where: { id: productId } });
+  if (!product) {
+    return { error: "This item is no longer available." };
+  }
+  if (!product.inStock) {
+    return { error: `${product.name} is no longer available.` };
+  }
+
+  const result = await chargeAndRecordOrder(user.id, [
+    {
+      productId: product.id,
+      quantity: 1,
+      productName: product.name,
+      fallbackUnitPriceCents: product.priceCents,
+    },
+  ]);
+
+  if (!result.ok) {
+    return { error: result.error };
+  }
+
+  revalidatePath("/catalogue");
+  revalidatePath("/orders");
+  redirect(`/orders?placed=${result.orderId}`);
 }

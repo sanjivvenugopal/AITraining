@@ -6,10 +6,11 @@ left out.
 
 ## Who it's for
 
-One kind of user: a **buyer** at a company who has been given a fixed budget
-to spend on furniture from a single shop. There's no shopper self-signup, no
-seller/admin view, and no payment step — this is a demo of the ordering and
-budget-tracking flow, run from one laptop.
+One kind of user: a **buyer** at a company who has a real, spendable balance
+with a single furniture shop. There's no shopper self-signup and no
+seller/admin view — this is a demo of the ordering flow, run from one
+laptop, but placing an order here is a genuine transaction against that
+buyer's real balance on the shop's own system, not a local simulation.
 
 ## The core journey
 
@@ -17,39 +18,53 @@ budget-tracking flow, run from one laptop.
 2. **Browse the catalogue.** All furniture products are listed, grouped by
    category (Seating, Dining, Bedroom, etc.), each showing a picture, name,
    description, and price.
-3. **Add to cart.** The buyer adds products they want. Adding the same product
-   again increases its quantity.
-4. **Review the cart.** The buyer can see everything they've added, adjust
-   quantities (or remove items), and see a running total.
-5. **Place the order.** Confirming the order checks it against the buyer's
-   remaining budget. If it fits, the order is recorded and the cart is
-   cleared. If it doesn't fit, the buyer is told by how much and asked to
-   adjust the cart.
+3. **Add to cart, or Buy right away.** Every product has two options:
+   "Add to cart" for building up a multi-item order, or a **Buy** button that
+   skips the cart entirely — one click purchases just that item immediately,
+   still as a real, live-balance-checked payment.
+4. **Review the cart.** For anything added to the cart, the buyer can see
+   everything they've added, adjust quantities (or remove items), and see a
+   running total.
+5. **Place the order.** Confirming the cart (or clicking Buy on a single
+   item) is the real payment step — it checks the buyer's actual, live
+   balance and, if it fits, genuinely debits it. The cart is then cleared
+   and the order recorded. If it doesn't fit, the buyer is told by how much
+   and asked to adjust, and nothing is charged.
 6. **See order history.** Past orders are listed with what was bought and
-   when, alongside how much of the budget has been spent and how much is
-   left.
+   when, alongside the buyer's current real balance.
 
-## Budget rules
+## Balance rules
 
-- Every buyer has a **fixed budget** (a dollar allowance) assigned when their
-  account is created.
-- **Spend is calculated from actual placed orders** — it's not a number that
-  can drift out of sync, because it's added up fresh each time rather than
-  stored separately.
-- The buyer can see their remaining budget at all times: on the catalogue,
-  the cart, and the order history page, as a bar that turns amber when
-  budget is running low and red when it's used up.
-- **An order that would go over budget is refused**, and the buyer sees
-  exactly how far over it is and what their remaining budget is. This check
-  cannot be bypassed from the browser — it's enforced by the app itself, not
-  just hidden buttons.
-- If two orders were somehow placed at the exact same moment, the budget
-  check still holds — the app won't let both through if only one fits.
+- The buyer's balance is **real** — it lives on the furniture shop's own
+  system, not in this app. This app always shows the true, current figure
+  rather than a number it's keeping track of itself.
+- The buyer can see their balance at all times: in the top bar, and on the
+  catalogue, cart, and order history pages, turning amber when it's running
+  low and red when it's used up. If that live check can't be reached for a
+  moment, the app says so plainly rather than showing a guessed number.
+- **Placing an order is the actual payment**, whether it's the cart's
+  "Place order" (possibly several items) or a product's **Buy** button
+  (always exactly one of that item). Both genuinely debit the buyer's real
+  balance on the shop's system — neither is recorded locally and then
+  separately tallied.
+- **An order that would go over balance is refused**, and the buyer sees
+  exactly how far over it is and what their remaining balance is. Nothing is
+  charged when this happens. This check cannot be bypassed from the browser
+  — it's the shop's own system checking, not just a hidden button here.
+- If the shop's payment system can't be reached when an order is submitted,
+  the order is refused with a plain "try again" message, rather than being
+  approved on a guess.
 
 ## Catalogue rules
 
 - Each product has a name, description, category, price, and a picture
   (a stand-in emoji + colour, since there's no product photography yet).
+- The catalogue is **live** — every time the browse screen is opened, the app
+  checks in with the furniture shop's own product system for current names,
+  categories, and prices (at most once a minute, since that check takes a
+  few seconds; more frequent visits just reuse the last check). If that
+  check can't reach the shop for some reason, the app quietly keeps showing
+  whatever it last knew, rather than breaking the page.
 - A product can be marked **out of stock**; buyers can't add it to their cart,
   and the "Add to cart" button reads "Unavailable" instead.
 - If an item already in someone's cart goes out of stock before they order,
@@ -77,19 +92,24 @@ budget-tracking flow, run from one laptop.
 - Staying logged in lasts 7 days, after which the buyer needs to log in
   again.
 - There's a demo account seeded for trying the app out: email
-  `buyer@example.com`, password `password123`, with a $7,500 budget and 12
-  demo products.
+  `buyer@example.com`, password `password123`. Its balance is real and comes
+  from the shop's own system, not a number this app assigned. The catalogue
+  itself is a real furniture dataset (762 items across 17 categories),
+  imported once from an external source and now stored locally, refreshed
+  live on every visit.
 
 ## What the app deliberately does NOT do
 
 - No sign-up screen — buyer accounts are set up ahead of time, not created by
   the buyer themselves.
-- No admin screen — budgets and the catalogue are edited directly in the
-  database, not through the app's UI.
-- No payment processing or shipping — placing an order just records it; there
-  is no checkout beyond the budget check.
+- No admin screen — the catalogue is edited directly in the database, not
+  through the app's UI (and there's no local budget left to edit — balance
+  is entirely the shop's own system now).
+- No shipping — placing an order records it and genuinely charges the
+  buyer's real balance, but there's nothing beyond that (no delivery
+  tracking, no fulfillment).
 - No more than one buyer role — there's no manager view, no approvals
-  workflow, no per-buyer budget editing from within the app.
+  workflow.
 - No password reset or rate-limiting on login — acceptable for a local demo,
   not for a public one.
 - No real product photography — pictures are an emoji plus a colour swatch.
@@ -103,8 +123,10 @@ check that:
 - Logging in with the wrong password or an unregistered email shows the same
   message either way.
 - Adding items, changing quantities, and removing items in the cart update
-  the total and budget-remaining figure immediately.
-- Placing an order that fits the budget succeeds, clears the cart, and shows
-  up in order history with the budget correctly reduced.
-- Attempting to place an order that exceeds the remaining budget is refused,
-  with a message stating how much over budget it is.
+  the total and balance-remaining figure immediately.
+- Placing an order that fits the balance succeeds, clears the cart, shows up
+  in order history, and — checked independently against the shop's own
+  system — really did reduce the real balance by the order total.
+- Attempting to place an order that exceeds the remaining balance is
+  refused, with a message stating how much over it is, and the real balance
+  is confirmed unchanged afterward.

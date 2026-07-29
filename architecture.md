@@ -88,8 +88,11 @@ classDiagram
 
 **In plain English:**
 
-- **User** is the buyer's account — their login details and the one number
-  that drives the whole app, `budgetCents` (their spending allowance).
+- **User** is the buyer's account — their login details. `budgetCents` is
+  shown in the diagram because the column still exists, but it's vestigial:
+  the buyer's real, spendable balance is fetched live from the furniture
+  shop's own API instead (see "Balance and order placement" below), and
+  nothing reads this column anymore.
 - **Product** is one item in the catalogue — a sofa, a chair, a lamp — with
   its name, description, category, and price. `emoji` + `accent` are just the
   stand-in picture (see below).
@@ -109,7 +112,7 @@ much. `Order` and `CartItem` both connect `User` to `Product`, but for two
 different purposes: `CartItem` is temporary and editable, `OrderItem` is
 permanent and never changes.
 
-- **User** — buyer account. `budgetCents` is the fixed allowance.
+- **User** — buyer account. `budgetCents` is vestigial (see above).
 - **Product** — catalogue item. `emoji` + `accent` (a Tailwind gradient
   class) stand in for a product photo.
 - **CartItem** — one row per `(userId, productId)` pair (unique constraint),
@@ -124,32 +127,130 @@ All money is **integer cents** end to end; conversion to a display string
 (`formatMoney` / `formatMoneyShort`) happens only in [money.ts](src/lib/money.ts),
 nowhere else.
 
-## Budget enforcement
+## Balance and order placement (external)
 
-This is the one business rule with real logic behind it, and it lives
-entirely server-side in `placeOrder()` ([actions.ts](src/lib/actions.ts)):
+The buyer's balance is **not** tracked in this app's database — it lives on
+the furniture shop's own API, and placing an order there is the actual
+payment. `src/lib/balance.ts` is the only thing that talks to it:
 
-1. Load the buyer's cart with current product prices (never trust a price
-   submitted from the browser).
-2. Reject if the cart is empty, or if anything in it has gone out of stock.
-3. Inside a **Prisma transaction**: sum the buyer's past orders
-   (`order.aggregate`) to get committed spend, subtract from `budgetCents` to
-   get what's actually left, and compare against the new order's total.
-   Doing the sum *inside* the transaction (rather than before it starts)
-   closes the race window where two simultaneous orders could each check
-   against the same stale "remaining" figure and both pass.
-4. On success: create the `Order` + `OrderItem` rows, delete the cart, and
-   redirect to `/orders?placed=<id>`.
-5. On failure: throw a typed `BudgetExceeded` error carrying both numbers, so
-   the caller can render "$X over your remaining budget of $Y" without a
-   second query.
+- `getLiveBalanceCents()` — `GET /users/{API_USER_ID}` with the `x-api-key`
+  header. Returns cents, or `null` if the call fails (network error, API
+  down) — callers show an "unavailable" state rather than guessing at a
+  number. Used by `getBudget()` ([dal.ts](src/lib/dal.ts)), which every page
+  and `Nav` call to render the balance.
+- `placeExternalOrder(items)` — `POST /orders` with `user_id` + line items,
+  plus an `Idempotency-Key` (a fresh `randomUUID()` per attempt) so a retry
+  of the same request can't double-charge. Per the shop API's own docs,
+  this call *is* the payment — it checks the live balance and debits it
+  atomically on their end, so there's no local race window left to guard
+  against (the old version of this app had its own transaction-based check
+  for exactly that race; it's gone because the check itself moved).
 
-Spend is **never** stored as a running counter — `getBudget()`
-([dal.ts](src/lib/dal.ts)) derives it by summing `Order.totalCents` every
-time, so it can't drift out of sync with the order history. The UI-level
-"can't afford this" hints (e.g. the amber note on `ProductCard`, the disabled
-state on the place-order button) are early warnings only; the transaction
-above is the actual guard and runs regardless of what the UI allowed.
+Two entry points share the real work, both in [actions.ts](src/lib/actions.ts):
+
+- `placeOrder()` — the cart, possibly several lines, triggered from
+  `/cart`'s "Place order".
+- `buyNow()` — a single product, quantity always 1, triggered from the
+  **Buy** button on every `ProductCard` (via the client-side
+  [BuyButtonForm.tsx](src/components/BuyButtonForm.tsx), which renders
+  whatever error the server returns — insufficient balance, out of stock,
+  API unreachable — right under that product's Buy button using
+  `useActionState`, the same pattern `PlaceOrderForm` already used).
+
+Both call a shared internal helper, `chargeAndRecordOrder(userId, lines)`:
+
+1. Call `placeExternalOrder()`. Three outcomes:
+   - **402 (insufficient balance):** fetch the live balance again and return
+     "$X over your remaining balance of $Y".
+   - **Other failure (network, 5xx):** return a generic "couldn't reach the
+     payment system" error. This does **not** fall back to any local
+     check — approving an order the live system was never asked about would
+     defeat the point of moving enforcement there.
+   - **Success:** the API's response carries the prices it actually
+     charged (`unit_price`/`total_price`), which is what gets written to
+     this app's own `Order`/`OrderItem` rows next — not a local
+     recomputation — so local order history can't drift from the real
+     charge.
+
+`placeOrder()` and `buyNow()` each do their own checks *before* calling this
+(cart-empty / out-of-stock for the former, product-exists / out-of-stock for
+the latter — still purely local, since the shop's API doesn't know about
+this app's `inStock` flag), and their own cleanup *after* it succeeds
+(`placeOrder()` clears the cart; `buyNow()` has no cart involvement), then
+both redirect to `/orders?placed=<id>`.
+
+`User.budgetCents` is no longer read anywhere (see the note in
+`schema.prisma`) — it's a leftover from before this integration, kept rather
+than migrated away since removing a column wasn't asked for. The UI-level
+"can't afford this" hints (the amber note on `ProductCard`, the disabled
+state on the place-order button) are still early warnings only, computed
+from whatever `getBudget()` last returned; the external call in step 3 above
+is the actual guard and runs regardless of what the UI allowed.
+
+**Known edge case:** if step 3 succeeds (the buyer is genuinely charged) but
+the local `Order`/`OrderItem` write in step 4 then fails, there's no
+reconciliation — it's logged loudly and the error surfaces, but the local
+history and the real balance could momentarily disagree. Acceptable for a
+demo; would need real handling (e.g. a reconciliation job, or writing the
+local row first in a compensatable way) before any production use.
+
+## Live catalogue sync
+
+`/catalogue` doesn't only read from the local database — it first calls
+`refreshCatalogueFromApi()` ([catalogue.ts](src/lib/catalogue.ts)), which
+keeps the local `Product` table in step with the shop's own catalogue API
+(`https://day1.training.cognitivo.com.au/catalogue/search-index`, sent with
+the `x-api-key` header from `API_KEY`).
+
+```
+GET /catalogue
+   -> refreshCatalogueFromApi()   (src/lib/catalogue.ts)
+        -> fetch(search-index)   [skipped if synced <60s ago]
+        -> bulk upsert into Product (raw SQL, matched by id)
+   -> db.product.findMany() + cartItem/budget queries, as before
+```
+
+Why it's built this way, not as a straight swap of the data source:
+
+- **Upsert, never replace.** `CartItem` and `OrderItem` hold foreign keys to
+  `Product.id`. A wholesale delete-and-recreate (like the one-off importer
+  uses) would violate `OrderItem`'s `ON DELETE RESTRICT` the moment a real
+  order exists, and would silently orphan any cart. Matching on `id` (the
+  API's `item_id`, which is stable) means Add to Cart, budget checks, and
+  order history keep working against the same local rows — the sync only
+  ever refreshes their `name`/`description`/`category`/`priceCents`/`emoji`/
+  `accent` fields.
+- **Throttled, not on every request.** The upstream API measured 3+ seconds
+  per call. Blocking every single `/catalogue` view on that would make the
+  page feel broken. A module-level `lastSyncedAt` timestamp
+  (`SYNC_INTERVAL_MS = 60_000`) limits an actual fetch+sync to once a
+  minute; visits inside that window just read the already-synced local
+  table, which takes under 100ms.
+- **One bulk statement, not one query per product.** The first version
+  looped `db.product.upsert()` per item inside a `$transaction` — correct,
+  but ~762 individual statements took several seconds even with SQLite's
+  local, no-network I/O. It's now a single `INSERT ... ON CONFLICT("id") DO
+  UPDATE` built with `Prisma.sql`/`Prisma.join`, which is fast regardless of
+  catalogue size.
+- **Fails soft.** If the fetch throws or the API returns a non-2xx, the
+  error is logged and swallowed — the page falls back to whatever was last
+  synced rather than crashing. Matters most mid-demo, on a flaky connection.
+- **inStock is sync-proof.** Like `seed.ts`, the upsert's column list and
+  `UPDATE SET` clause both omit `inStock`, so it's set only by SQLite's own
+  column default on first insert. A manual "mark out of stock" edit made via
+  `db:studio` is never undone by the next sync.
+
+The mapping from the API's shape (`item_id`, `product_name`, `price`,
+`category`, `colours`, `width`/`height`/`depth`) into this app's `Product`
+shape lives in [catalogue-mapping.ts](src/lib/catalogue-mapping.ts) —
+shared with `prisma/import-catalog.ts` (see below) so both code paths treat
+the same source category the same way (same emoji, same gradient).
+
+**Known cost:** rendering all 762 products server-side takes roughly 3
+seconds in `next dev` — confirmed via direct timing that the database
+queries themselves are under 100ms, so the cost is React server-rendering
+that many cards, not the live sync. There's no pagination or
+category-narrowing yet; worth a follow-up if this catalogue size sticks.
 
 ## Auth
 
@@ -175,7 +276,9 @@ above is the actual guard and runs regardless of what the UI allowed.
 ```
 prisma/
   schema.prisma     Data model
-  seed.ts           Demo catalogue (12 products) + demo buyer, idempotent (upserts)
+  seed.ts           Demo buyer + catalogue, loaded from catalog-data.json, idempotent (upserts)
+  catalog-data.json Catalogue snapshot (762 products), generated by import-catalog.ts
+  import-catalog.ts One-off import from the source MongoDB catalogue into catalog-data.json + the DB
 src/
   app/
     login/          LoginForm (client component) + page
@@ -183,13 +286,16 @@ src/
     cart/           Line items, quantity controls, PlaceOrderForm
     orders/         Order history + budget summary
     page.tsx        Root: redirects to /catalogue or /login
-  components/       ProductCard, BudgetBar, Nav, SubmitButton (shared UI)
+  components/       ProductCard, BudgetBar, Nav, SubmitButton, BuyButtonForm (shared UI)
   lib/
-    db.ts           Single shared PrismaClient (globalThis-cached in dev)
-    session.ts      Cookie read/write
-    dal.ts          getCurrentUser / requireUser / getBudget
-    actions.ts      All server actions (auth + cart + orders)
-    money.ts        Cents -> display string
+    db.ts               Single shared PrismaClient (globalThis-cached in dev)
+    session.ts          Cookie read/write
+    dal.ts              getCurrentUser / requireUser / getBudget
+    actions.ts          All server actions (auth + cart + orders)
+    money.ts            Cents -> display string
+    catalogue.ts        Live sync from the shop's catalogue API into Product
+    catalogue-mapping.ts Source-shape -> Product-shape, shared with import-catalog.ts
+    balance.ts          Live balance + real order placement via the shop's API
   generated/prisma/ Prisma client output (git-ignored)
 ```
 

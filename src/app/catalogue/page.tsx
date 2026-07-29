@@ -1,5 +1,6 @@
 import { db } from "@/lib/db";
 import { requireUser, getBudget } from "@/lib/dal";
+import { refreshCatalogueFromApi } from "@/lib/catalogue";
 import { Nav } from "@/components/Nav";
 import { BudgetBar } from "@/components/BudgetBar";
 import { ProductCard } from "@/components/ProductCard";
@@ -9,13 +10,19 @@ export const metadata = { title: "Catalogue — Hearth & Grain" };
 export default async function CataloguePage() {
   const user = await requireUser();
 
+  // Pull the latest prices/names/categories from the shop's live catalogue
+  // API before reading from the local table, so what's shown here is always
+  // current. Add to cart / budget checks still run against the local table
+  // (never the live response directly), which this keeps in sync.
+  await refreshCatalogueFromApi();
+
   const [products, cartItems, budget] = await Promise.all([
     db.product.findMany({ orderBy: [{ category: "asc" }, { name: "asc" }] }),
     db.cartItem.findMany({
       where: { userId: user.id },
       select: { productId: true, quantity: true },
     }),
-    getBudget(user),
+    getBudget(),
   ]);
 
   // productId -> quantity, so each card can show "2 in cart" without its own query.

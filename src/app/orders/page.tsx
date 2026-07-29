@@ -27,7 +27,7 @@ export default async function OrdersPage({
       include: { items: true },
       orderBy: { createdAt: "desc" },
     }),
-    getBudget(user),
+    getBudget(),
   ]);
 
   // Only celebrate an order that really exists and really belongs to this buyer,
@@ -50,7 +50,7 @@ export default async function OrdersPage({
             role="status"
             className="mt-4 rounded-lg bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800"
           >
-            Order #{justPlacedId} placed. Your budget has been updated.
+            Order #{justPlacedId} placed. Your balance has been updated.
           </p>
         )}
 
@@ -131,7 +131,9 @@ export default async function OrdersPage({
                 <div className="flex justify-between">
                   <dt className="text-brand-600">Total committed</dt>
                   <dd className="font-medium tabular-nums">
-                    {formatMoney(budget.spentCents)}
+                    {formatMoney(
+                      orders.reduce((sum, order) => sum + order.totalCents, 0),
+                    )}
                   </dd>
                 </div>
               </dl>

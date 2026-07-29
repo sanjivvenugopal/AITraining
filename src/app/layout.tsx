@@ -3,7 +3,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "Hearth & Grain — Buyer Portal",
-  description: "Browse the catalogue and place orders against your budget.",
+  description: "Browse the catalogue and place orders against your balance.",
 };
 
 export default function RootLayout({

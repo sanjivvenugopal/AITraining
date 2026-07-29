@@ -1,6 +1,7 @@
 import { addToCart } from "@/lib/actions";
 import { formatMoney } from "@/lib/money";
 import { SubmitButton } from "@/components/SubmitButton";
+import { BuyButtonForm } from "@/components/BuyButtonForm";
 
 type ProductCardProps = {
   product: {
@@ -13,14 +14,18 @@ type ProductCardProps = {
     accent: string;
     inStock: boolean;
   };
-  /** Used only to warn the buyer early — the real check happens on the server. */
-  remainingCents: number;
+  /**
+   * Used only to warn the buyer early — the real check happens on the
+   * server. Null when the live balance couldn't be fetched; the warning is
+   * skipped rather than guessed at.
+   */
+  remainingCents: number | null;
   /** How many of this product are already in the cart, if any. */
   inCart: number;
 };
 
 export function ProductCard({ product, remainingCents, inCart }: ProductCardProps) {
-  const overBudget = product.priceCents > remainingCents;
+  const overBudget = remainingCents !== null && product.priceCents > remainingCents;
 
   return (
     <article className="flex flex-col overflow-hidden rounded-xl border border-brand-200 bg-white shadow-sm transition-shadow hover:shadow-md">
@@ -57,7 +62,7 @@ export function ProductCard({ product, remainingCents, inCart }: ProductCardProp
 
         {overBudget && (
           <p className="mt-2 text-xs font-medium text-amber-700">
-            More than your remaining budget
+            More than your remaining balance
           </p>
         )}
 
@@ -71,6 +76,9 @@ export function ProductCard({ product, remainingCents, inCart }: ProductCardProp
             {product.inStock ? "Add to cart" : "Unavailable"}
           </SubmitButton>
         </form>
+
+        {/* Skips the cart entirely — a real, immediate charge for just this item. */}
+        <BuyButtonForm productId={product.id} disabled={!product.inStock} />
       </div>
     </article>
   );

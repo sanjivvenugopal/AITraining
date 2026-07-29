@@ -3,6 +3,7 @@ import { cache } from "react";
 import { redirect } from "next/navigation";
 import { db } from "@/lib/db";
 import { readSession } from "@/lib/session";
+import { getLiveBalanceCents } from "@/lib/balance";
 
 // The single doorway to "who is logged in". Every page and every action asks
 // this module rather than reading the cookie itself, so the check can't be
@@ -15,7 +16,6 @@ export type CurrentUser = {
   id: string;
   name: string;
   email: string;
-  budgetCents: number;
 };
 
 /** The logged-in buyer, or null. Use on pages that work either way. */
@@ -26,7 +26,7 @@ export const getCurrentUser = cache(async (): Promise<CurrentUser | null> => {
   // Selecting explicit fields keeps passwordHash from ever leaving the database.
   const user = await db.user.findUnique({
     where: { id: userId },
-    select: { id: true, name: true, email: true, budgetCents: true },
+    select: { id: true, name: true, email: true },
   });
 
   // Cookie is valid but the user is gone (e.g. the database was reset).
@@ -44,34 +44,19 @@ export async function requireUser(): Promise<CurrentUser> {
 }
 
 export type Budget = {
-  totalCents: number;
-  spentCents: number;
-  remainingCents: number;
-  /** 0–100, clamped, for drawing the progress bar. */
-  usedPercent: number;
+  /**
+   * The buyer's real balance in cents, fetched live from the furniture
+   * shop's own account API — null if that fetch failed (network hiccup,
+   * API down), in which case the figure is unknown rather than zero.
+   */
+  remainingCents: number | null;
 };
 
 /**
- * How much of the buyer's allowance is left.
- * Spend is derived by summing placed orders rather than kept as a running
- * total, so it can never drift out of step with the order history.
+ * How much the buyer can still spend, according to the shop's own ledger.
+ * This app's database no longer tracks or enforces this — see the note on
+ * budgetCents in schema.prisma.
  */
-export const getBudget = cache(async (user: CurrentUser): Promise<Budget> => {
-  const { _sum } = await db.order.aggregate({
-    where: { userId: user.id },
-    _sum: { totalCents: true },
-  });
-
-  const spentCents = _sum.totalCents ?? 0;
-  const totalCents = user.budgetCents;
-
-  return {
-    totalCents,
-    spentCents,
-    remainingCents: totalCents - spentCents,
-    usedPercent:
-      totalCents === 0
-        ? 100
-        : Math.min(100, Math.round((spentCents / totalCents) * 100)),
-  };
+export const getBudget = cache(async (): Promise<Budget> => {
+  return { remainingCents: await getLiveBalanceCents() };
 });

@@ -7,7 +7,7 @@ import { formatMoney } from "@/lib/money";
 
 /**
  * The confirm-order button plus whatever the server says if it refuses —
- * most often "this is over your remaining budget".
+ * most often "this is over your remaining balance".
  */
 export function PlaceOrderForm({
   totalCents,
@@ -32,7 +32,7 @@ export function PlaceOrderForm({
 
       {wouldExceedBudget && !state?.error && (
         <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm font-medium text-amber-800">
-          This order is over your remaining budget. Remove an item or two to
+          This order is over your remaining balance. Remove an item or two to
           continue.
         </p>
       )}
@@ -46,7 +46,7 @@ export function PlaceOrderForm({
       </SubmitButton>
 
       <p className="text-center text-xs text-brand-600">
-        This commits {formatMoney(totalCents)} of your budget.
+        This commits {formatMoney(totalCents)} of your balance.
       </p>
     </form>
   );

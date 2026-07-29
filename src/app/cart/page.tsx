@@ -19,7 +19,7 @@ export default async function CartPage() {
       include: { product: true },
       orderBy: { createdAt: "asc" },
     }),
-    getBudget(user),
+    getBudget(),
   ]);
 
   const totalCents = items.reduce(
@@ -129,15 +129,19 @@ export default async function CartPage() {
                     </dd>
                   </div>
                   <div className="flex justify-between">
-                    <dt className="text-brand-600">Budget after ordering</dt>
+                    <dt className="text-brand-600">Balance after ordering</dt>
                     <dd
                       className={`font-medium tabular-nums ${
-                        budget.remainingCents - totalCents < 0
-                          ? "text-red-600"
-                          : "text-emerald-700"
+                        budget.remainingCents === null
+                          ? "text-brand-600"
+                          : budget.remainingCents - totalCents < 0
+                            ? "text-red-600"
+                            : "text-emerald-700"
                       }`}
                     >
-                      {formatMoney(budget.remainingCents - totalCents)}
+                      {budget.remainingCents === null
+                        ? "Unknown"
+                        : formatMoney(budget.remainingCents - totalCents)}
                     </dd>
                   </div>
                 </dl>
@@ -145,7 +149,12 @@ export default async function CartPage() {
                 <div className="mt-4">
                   <PlaceOrderForm
                     totalCents={totalCents}
-                    wouldExceedBudget={totalCents > budget.remainingCents}
+                    // Unknown balance (live fetch failed) isn't treated as
+                    // "over budget" here — the server checks for real at
+                    // submit time regardless of this early hint.
+                    wouldExceedBudget={
+                      budget.remainingCents !== null && totalCents > budget.remainingCents
+                    }
                   />
                 </div>
               </div>
