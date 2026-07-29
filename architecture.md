@@ -44,11 +44,70 @@ Browser (form submit)
 
 ## Data model ([schema.prisma](prisma/schema.prisma))
 
+```mermaid
+classDiagram
+    class User {
+        id
+        email
+        name
+        passwordHash
+        budgetCents
+    }
+    class Product {
+        id
+        name
+        description
+        category
+        priceCents
+        emoji
+        accent
+        inStock
+    }
+    class CartItem {
+        id
+        quantity
+    }
+    class Order {
+        id
+        totalCents
+        createdAt
+    }
+    class OrderItem {
+        id
+        productName
+        quantity
+        unitPriceCents
+    }
+
+    User "1" --> "0..*" CartItem : has sitting in cart
+    Product "1" --> "0..*" CartItem : appears in
+    User "1" --> "0..*" Order : places
+    Order "1" --> "1..*" OrderItem : made up of
+    Product "1" --> "0..*" OrderItem : was ordered as
 ```
-User  ──< CartItem >──  Product
-  │                         │
-  └──< Order ──< OrderItem ─┘
-```
+
+**In plain English:**
+
+- **User** is the buyer's account — their login details and the one number
+  that drives the whole app, `budgetCents` (their spending allowance).
+- **Product** is one item in the catalogue — a sofa, a chair, a lamp — with
+  its name, description, category, and price. `emoji` + `accent` are just the
+  stand-in picture (see below).
+- **CartItem** is the "sticky note" connecting a **User** to a **Product**
+  they want to buy, plus how many. It only exists between browsing and
+  ordering — placing an order clears it out.
+- **Order** is a receipt: one per checkout, remembering the total and when it
+  happened. A user can have many.
+- **OrderItem** is one line on that receipt — which product, how many, and at
+  what price *at the time*. It exists so that the receipt never changes even
+  if the catalogue price changes later.
+
+So the shape is: a **User** fills a **cart** (User ↔ Product, via CartItem)
+and then, on checkout, that cart is turned into an **Order** made of
+**OrderItems** — a permanent, frozen copy of what was bought and for how
+much. `Order` and `CartItem` both connect `User` to `Product`, but for two
+different purposes: `CartItem` is temporary and editable, `OrderItem` is
+permanent and never changes.
 
 - **User** — buyer account. `budgetCents` is the fixed allowance.
 - **Product** — catalogue item. `emoji` + `accent` (a Tailwind gradient
